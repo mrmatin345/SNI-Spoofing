@@ -8,16 +8,18 @@ traffic once the decoy has been acknowledged.
 
 import asyncio
 import os
+import platform
 import socket
 import sys
 import threading
+import time
 import traceback
 
 from fake_tcp import MSG_FAKE_ACKED, FakeInjectiveConnection, FakeTcpInjector
 from utils.config import ConfigError, Settings, load_config
-from utils.console import DEBUG, ui, silence_event_loop_noise
 from utils.network_tools import get_default_interface_ipv4, resolve_ipv4
 from utils.packet_templates import ClientHelloMaker
+from utils.ui import DEBUG, silence_event_loop_noise, ui
 
 # Read size for the relay. One full TCP segment plus slack fits in a single recv.
 RECV_BUFFER_SIZE = 65575
@@ -39,6 +41,30 @@ def get_exe_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def describe_platform() -> str:
+    """A short, human-readable OS label for the startup checklist."""
+    if sys.platform.startswith("win"):
+        release, version = platform.win32_ver()[:2]
+        return "Windows %s %s (%s)" % (release or "?", version or "", platform.machine())
+    return "%s %s (%s)" % (platform.system(), platform.release(), platform.machine())
+
+
+def has_admin_rights() -> bool:
+    """Whether this process is elevated, as far as Windows will tell us.
+
+    WinDivert needs administrator rights to load its driver; asking up front
+    turns an opaque ``Access is denied`` deep inside the driver into a checklist
+    line the operator can act on. An indeterminate answer is treated as "fine" —
+    this is a warning, never a gate.
+    """
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001 - not Windows, or the call is unavailable
+        return True
 
 
 def set_tcp_keepalive(sock: socket.socket) -> None:
@@ -80,12 +106,16 @@ def build_divert_filters(interface_ip: str, connect_ip: str, connect_port: int):
     )
 
 
-async def relay(src: socket.socket, dst: socket.socket, peer_task) -> None:
+async def relay(src: socket.socket, dst: socket.socket, peer_task, meter=None) -> None:
     """Pump bytes from *src* to *dst* until either end goes away.
 
     Both directions tear the pair down together: whichever side finishes first
     closes both sockets and cancels its peer, so no half-open relay is left
     running. Cleanup is idempotent, so the peer's own teardown is harmless.
+
+    *meter* is an optional presentational callback receiving the size of each
+    chunk; it feeds the console's throughput counters and is never consulted for
+    anything the relay itself does.
     """
     loop = asyncio.get_running_loop()
     try:
@@ -94,6 +124,8 @@ async def relay(src: socket.socket, dst: socket.socket, peer_task) -> None:
             if not data:
                 break  # clean end of stream
             await loop.sock_sendall(dst, data)
+            if meter is not None:
+                meter(len(data))
     except OSError:
         pass  # peer vanished mid-transfer; teardown below is the same either way
     finally:
@@ -134,7 +166,8 @@ class SniProxy:
         try:
             await asyncio.wait_for(conn.t2a_event.wait(), HANDSHAKE_TIMEOUT)
         except asyncio.TimeoutError:
-            ui.handshake_failed(dest=self.dest, reason="no response (timeout)")
+            ui.handshake_failed(dest=self.dest, reason="no response (timeout)",
+                                key=conn.src_port)
             return False
         # Any other outcome was already reported by the injector thread
         # (FakeTcpInjector.on_unexpected_packet), so don't log it twice.
@@ -144,7 +177,8 @@ class SniProxy:
         loop = asyncio.get_running_loop()
         server_sock = None
         conn = None
-        tunnel_open = False
+        tunnel = None
+        started = time.monotonic()
         try:
             # One draw covers the ClientHello's random, session id and key share.
             entropy = os.urandom(96)
@@ -176,13 +210,16 @@ class SniProxy:
                 return
 
             self._drop(conn)
-            ui.tunnel_up(client_addr, self.dest)
-            tunnel_open = True
+            tunnel = ui.tunnel_up(
+                client_addr, self.dest, setup_ms=(time.monotonic() - started) * 1000.0
+            )
 
             outbound = asyncio.create_task(
-                relay(server_sock, client_sock, asyncio.current_task())
+                relay(server_sock, client_sock, asyncio.current_task(),
+                      tunnel.download if tunnel else None)
             )
-            await relay(client_sock, server_sock, outbound)
+            await relay(client_sock, server_sock, outbound,
+                        tunnel.upload if tunnel else None)
 
         except asyncio.CancelledError:
             raise  # normal teardown when the peer relay direction closes first
@@ -199,8 +236,8 @@ class SniProxy:
             if server_sock is not None:
                 server_sock.close()
             client_sock.close()
-            if tunnel_open:
-                ui.tunnel_down(client_addr, self.dest)
+            if tunnel is not None:
+                ui.tunnel_down(client_addr, self.dest, tunnel)
 
     # -- accept loop --------------------------------------------------------- #
 
@@ -214,7 +251,7 @@ class SniProxy:
         Without the injector every connection would hang for the handshake
         timeout and fail, so stop the accept loop instead of pretending to work.
         """
-        ui.error("packet injector stopped", detail=str(exc) or repr(exc))
+        ui.injector_lost(str(exc) or repr(exc))
         if self._loop is None:
             return
         try:
@@ -248,6 +285,11 @@ class SniProxy:
         # Presentation only: silence the proactor loop's benign teardown noise.
         silence_event_loop_noise(loop)
         listener.listen()
+        # Everything that could stop the proxy from working has now succeeded,
+        # so the startup checklist closes here and the live view takes over.
+        ui.step("listener", "ok", "%s:%d" % (s.listen_host, s.listen_port))
+        ui.boot_end(True)
+        ui.support()
         ui.online(
             s.listen_host, s.listen_port, self.connect_ip, s.connect_port,
             s.fake_sni, self.interface_ipv4, BYPASS_METHOD, DATA_MODE,
@@ -270,13 +312,19 @@ class SniProxy:
 def open_injector(connections, filters) -> FakeTcpInjector:
     """Open a WinDivert handle, trying each filter until one is accepted."""
     last_exc = RuntimeError("no WinDivert filter to try")
-    for w_filter in filters:
+    for index, w_filter in enumerate(filters):
         injector = FakeTcpInjector(w_filter, connections)
         try:
             injector.open()
         except Exception as exc:  # noqa: BLE001 - reported to the user below
             last_exc = exc
             continue
+        ui.step("windivert driver", "ok", "handle open")
+        ui.step(
+            "packet filter", "ok",
+            "payload-free segments only (kernel fast path)" if index == 0
+            else "all segments (this build lacks tcp.PayloadLength)",
+        )
         ui.debug("windivert filter active", detail=w_filter)
         return injector
     raise last_exc
@@ -300,60 +348,127 @@ async def run(proxy: SniProxy, filters) -> None:
         injector.close()
 
 
-def main() -> int:
-    ui.banner()
+def preflight() -> "tuple[Settings, str, str] | None":
+    """Walk the startup checks, reporting each one, until something is wrong.
+
+    Every failure here used to surface as a single opaque line. Reporting the
+    checks as they pass means a failure arrives with everything that already
+    worked visible above it, which is most of what a diagnosis needs.
+    """
     if not sys.platform.startswith("win"):
+        ui.step("operating system", "fail", "%s — Windows required" % sys.platform)
+        ui.boot_end(False)
         ui.fatal(
             "unsupported platform",
-            "WinDivert is Windows-only, so this proxy cannot run on "
-            + sys.platform + ".",
+            "WinDivert is Windows-only, so this proxy cannot run on %s."
+            % sys.platform,
+            hints=("run it on Windows 7 or newer, as administrator",),
         )
-        return 1
+        return None
+    ui.step("operating system", "ok", describe_platform())
 
+    elevated = has_admin_rights()
+    ui.step(
+        "privileges", "ok" if elevated else "warn",
+        "administrator" if elevated else "not elevated — the driver will refuse to load",
+    )
+
+    config_path = os.path.join(get_exe_dir(), "config.json")
     try:
-        settings = load_config(os.path.join(get_exe_dir(), "config.json"))
+        settings = load_config(config_path)
     except ConfigError as exc:
-        ui.fatal("invalid configuration", str(exc))
-        return 1
+        ui.step("configuration", "fail", config_path)
+        ui.boot_end(False)
+        ui.fatal(
+            "invalid configuration", str(exc),
+            hints=(
+                "config.json must sit next to the executable",
+                "keys: LISTEN_HOST, LISTEN_PORT, CONNECT_IP, CONNECT_PORT, FAKE_SNI",
+            ),
+        )
+        return None
+    ui.step("configuration", "ok", "config.json  ·  listen %s:%d"
+            % (settings.listen_host, settings.listen_port))
 
     connect_ip = resolve_ipv4(settings.connect_host)
     if not connect_ip:
+        ui.step("destination", "fail", settings.connect_host)
+        ui.boot_end(False)
         ui.fatal(
             "cannot resolve destination",
-            "CONNECT_IP (" + settings.connect_host + ") is neither an IPv4 "
-            "address nor a resolvable hostname.",
+            "CONNECT_IP (%s) is neither an IPv4 address nor a resolvable hostname."
+            % settings.connect_host,
+            hints=(
+                "check the spelling of CONNECT_IP in config.json",
+                "if it is a hostname, make sure DNS works on this machine",
+            ),
         )
-        return 1
+        return None
+    resolved = "" if settings.connect_is_ip else "  ·  resolved from %s" % settings.connect_host
+    ui.step("destination", "ok", "%s:%d%s" % (connect_ip, settings.connect_port, resolved))
 
     interface_ipv4 = get_default_interface_ipv4(connect_ip)
     if not interface_ipv4:
+        ui.step("local interface", "fail", "no route to %s" % connect_ip)
+        ui.boot_end(False)
         ui.fatal(
             "no route to destination",
-            "Could not determine the local IPv4 interface used to reach "
-            + connect_ip + ". Check your network connection and CONNECT_IP.",
+            "Could not determine the local IPv4 interface used to reach %s."
+            % connect_ip,
+            hints=(
+                "check that this machine is online",
+                "check CONNECT_IP in config.json",
+                "a VPN or a disconnected adapter can hide the route",
+            ),
         )
+        return None
+    ui.step("local interface", "ok", interface_ipv4)
+
+    return settings, connect_ip, interface_ipv4
+
+
+def main() -> int:
+    ui.banner()
+    ui.boot_begin()
+
+    checked = preflight()
+    if checked is None:
         return 1
+    settings, connect_ip, interface_ipv4 = checked
 
     proxy = SniProxy(settings, connect_ip, interface_ipv4)
     filters = build_divert_filters(interface_ipv4, connect_ip, settings.connect_port)
 
-    ui.support()
     try:
         asyncio.run(run(proxy, filters))
     except KeyboardInterrupt:
         ui.shutdown()
         return 0
     except ConfigError as exc:
-        ui.fatal("could not start the proxy", str(exc))
+        ui.step("listener", "fail", "%s:%d" % (settings.listen_host, settings.listen_port))
+        ui.boot_end(False)
+        ui.fatal(
+            "could not start the proxy", str(exc),
+            hints=(
+                "another program (or a second copy of this one) may hold the port",
+                "change LISTEN_PORT in config.json",
+            ),
+        )
         return 1
     except Exception as exc:  # noqa: BLE001 - last line of defence for the CLI
         if DEBUG:
             traceback.print_exc()
+        ui.step("windivert driver", "fail", str(exc) or repr(exc))
+        ui.boot_end(False)
         ui.fatal(
-            "could not start the packet injector",
-            str(exc) or repr(exc),
+            "could not start the packet injector", str(exc) or repr(exc),
+            hints=(
+                "WinDivert needs administrator rights — run this as administrator",
+                "in PowerShell: Start-Process .\\SNI-Spoofing.exe -Verb RunAs",
+                "some antivirus / EDR suites block driver loading; allowlist WinDivert",
+                "set SNI_DEBUG=1 for the full traceback",
+            ),
         )
-        ui.info("WinDivert needs administrator privileges — try running as admin.")
         return 1
     ui.shutdown()
     return 1

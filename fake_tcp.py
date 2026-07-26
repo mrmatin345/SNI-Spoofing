@@ -25,7 +25,7 @@ from pydivert import Packet
 
 from injector import TcpInjector
 from monitor_connection import MonitorConnection
-from utils.console import ui
+from utils.ui import ui
 
 # Handshake outcomes handed from the injector thread back to asyncio.
 MSG_FAKE_ACKED = "fake_data_ack_recv"
@@ -161,7 +161,8 @@ class FakeTcpInjector(TcpInjector):
     def on_unexpected_packet(self, packet: Packet, connection: FakeInjectiveConnection, info_m: str):
         # Presentation only: report the interruption meaningfully instead of
         # dumping the raw packet object. The teardown below is unchanged.
-        ui.handshake_failed(dest=(connection.dst_ip, connection.dst_port), reason=info_m)
+        ui.handshake_failed(dest=(connection.dst_ip, connection.dst_port),
+                            reason=info_m, key=connection.src_port)
         connection.monitor = False
         connection.sock.close()
         connection.peer_sock.close()

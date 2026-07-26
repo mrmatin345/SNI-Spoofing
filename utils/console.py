@@ -25,13 +25,12 @@ so the tool always runs.
 from __future__ import annotations
 
 import os
-import sys
 import threading
 import time
 from datetime import datetime, timedelta
 
 APP_NAME = "SNI-SPOOFING"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 TAGLINE = "Bypass Deep Packet Inspection · TCP/TLS header manipulation"
 
 # Full technical detail (per-packet anomalies, tracebacks) is opt-in.
@@ -185,6 +184,28 @@ class _UI:
     def debug(self, msg: str, detail: str | None = None) -> None:
         if DEBUG:
             self._log("·", "muted", msg, detail)
+
+    def fatal(self, msg: str, detail: str | None = None) -> None:
+        """A startup problem the operator has to fix — rendered so it can't be missed."""
+        if self.console is None:
+            self._out(f"\nERROR: {msg}" + (f"\n{detail}" if detail else "") + "\n")
+            return
+        body = Text()
+        body.append(msg, style="err")
+        if detail:
+            body.append("\n\n")
+            body.append(detail, style="value")
+        self._out(Text())
+        self._out(
+            Panel(
+                body,
+                title="[err]cannot start[/]",
+                title_align="left",
+                box=box.ROUNDED,
+                border_style="err",
+                padding=(1, 2),
+            )
+        )
 
     # -- public: startup ---------------------------------------------------- #
 

@@ -34,9 +34,14 @@ Edit `config.json`:
 |---------------|----------------------------------------------------------|
 | `LISTEN_HOST` | Local address the proxy listens on (e.g. `0.0.0.0`).     |
 | `LISTEN_PORT` | Local port the proxy listens on (e.g. `40443`).          |
-| `CONNECT_IP`  | Destination IP to tunnel to.                             |
+| `CONNECT_IP`  | Destination to tunnel to — an IPv4 address or a hostname. |
 | `CONNECT_PORT`| Destination port (usually `443`).                        |
 | `FAKE_SNI`    | Decoy SNI shown to the DPI (max 219 bytes).              |
+
+A hostname in `CONNECT_IP` is resolved once at startup and pinned for the whole
+session, because the WinDivert filter is built from the literal address.
+Configuration problems are reported up front with the reason, instead of failing
+later per connection.
 
 ## Usage
 
@@ -69,10 +74,39 @@ The console is designed to stay calm and readable while the proxy runs:
   $env:SNI_DEBUG=1; python main.py
   ```
 
+## Project layout
+
+| Path                        | Role                                                     |
+|-----------------------------|----------------------------------------------------------|
+| `main.py`                   | Config startup, the listening proxy and the relay loops.  |
+| `fake_tcp.py`               | The bypass: watches the handshake, injects the decoy.     |
+| `injector.py`               | Thin WinDivert wrapper (open / receive / re-inject).      |
+| `monitor_connection.py`     | Per-connection handshake state shared with the injector.  |
+| `utils/config.py`           | `config.json` loading and validation (no side effects).   |
+| `utils/packet_templates.py` | Byte-level TLS record builders.                           |
+| `utils/network_tools.py`    | Interface discovery and hostname resolution.              |
+| `utils/console.py`          | All console output (purely presentational).               |
+
+## Tests
+
+The test suite stubs the Windows-only `pydivert`, so it runs anywhere:
+
+```bash
+python -m pytest tests -q          # or: python tests/test_proxy.py
+```
+
+It covers the TLS template byte layout, config validation, the decoy scheduler,
+the divert-filter fallback, and the proxy lifecycle end to end (relaying,
+teardown, unreachable destinations, handshake timeouts).
+
 ## Notes
 
 - Only IPv4 destinations are currently wired up in `main.py`.
 - The `wrong_seq` bypass method is the only one currently implemented.
+- Only payload-free segments are diverted into userspace when the WinDivert
+  build supports `tcp.PayloadLength`; the handshake is all the bypass needs to
+  see, so relayed traffic stays on the kernel fast path. On builds that reject
+  that filter the proxy transparently falls back to diverting every segment.
 
 ---
 

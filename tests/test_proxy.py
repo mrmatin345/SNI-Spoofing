@@ -245,7 +245,9 @@ def test_binding_a_busy_port_reports_a_config_error():
 
 
 def proxy_stats():
-    from utils.console import ui
+    # The same ``ui`` object main.py reports into — utils.ui.ui. Reading a
+    # different instance is how these assertions used to see nothing but zeros.
+    from utils.ui import ui
     return {
         "total": ui.stats.total_tunnels,
         "active": ui.stats.active,

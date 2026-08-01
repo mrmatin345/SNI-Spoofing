@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.packet_templates import ClientHelloMaker, ServerHelloMaker  # noqa: E402
+from utils.packet_templates import ClientHelloMaker  # noqa: E402
 
 
 def test_client_hello_is_always_517_bytes():
@@ -46,15 +46,6 @@ def test_client_response_round_trip_including_short_payloads():
     for app_data in (b"", b"hello", os.urandom(5), os.urandom(100)):
         resp = ClientHelloMaker.get_client_response_with(app_data)
         assert ClientHelloMaker.parse_client_response(resp) == app_data
-
-
-def test_server_hello_round_trip():
-    rnd, sess_id, key_share, app_data = (
-        os.urandom(32), os.urandom(32), os.urandom(32), os.urandom(50),
-    )
-    sh = ServerHelloMaker.get_server_hello_with(rnd, sess_id, key_share, app_data)
-    r2, s2, ks2, a2 = ServerHelloMaker.parse_server_hello(sh)
-    assert (r2, s2, ks2, a2) == (rnd, sess_id, key_share, app_data)
 
 
 if __name__ == "__main__":

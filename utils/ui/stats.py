@@ -179,7 +179,15 @@ class Stats:
     # -- lifecycle ---------------------------------------------------------- #
 
     def open(self, client=None, dest=None, setup_ms: "float | None" = None):
-        """Register a tunnel; returns ``(tunnel, total, active)``."""
+        """Register a tunnel; returns ``(tunnel, total, active)``.
+
+        An established tunnel *is* the success: the decoy was injected and the
+        peer acknowledged it, which is the whole thing the verdict is asking
+        about. What is deliberately not recorded here is a second outcome when the
+        same tunnel later closes — a tunnel that carried traffic for an hour and
+        then ended normally is not a failure, and counting both would make every
+        success cancel itself out.
+        """
         with self._lock:
             self.total_tunnels += 1
             self.active += 1
@@ -269,43 +277,58 @@ class Stats:
         rather than tracking every wobble in the last few handshakes.
         """
         with self._lock:
-            outcomes = list(self._outcomes)
-            current = self._verdict
-            if not outcomes:
-                return VERDICT_READY
-            count = len(outcomes)
-            rate = sum(1 for ok in outcomes if ok) / count
-            enough = count >= MIN_VERDICT_SAMPLES
+            return self._verdict_locked()
 
-            if current == VERDICT_WORKING:
-                if enough and rate < BLOCKED_ENTER:
-                    current = VERDICT_BLOCKED
-                elif enough and rate < WORKING_EXIT:
-                    current = VERDICT_STRUGGLING
-            elif rate >= WORKING_ENTER or (current == VERDICT_READY and rate > 0):
-                # The first accepted decoy is the answer the operator is waiting
-                # for; it should not have to clear a statistical bar.
-                current = VERDICT_WORKING
-            elif enough and rate < BLOCKED_ENTER:
+    def _verdict_locked(self) -> str:
+        """:meth:`verdict` with ``_lock`` already held.
+
+        The hysteresis state (``_verdict``) is advanced here, so this is a read
+        that writes. Keeping it in one place means the transition happens exactly
+        once per call regardless of which entry point asked, instead of a second
+        caller re-running it against a half-updated view.
+        """
+        outcomes = self._outcomes
+        current = self._verdict
+        if not outcomes:
+            return VERDICT_READY
+        count = len(outcomes)
+        rate = sum(1 for ok in outcomes if ok) / count
+        enough = count >= MIN_VERDICT_SAMPLES
+
+        if current == VERDICT_WORKING:
+            if enough and rate < BLOCKED_ENTER:
                 current = VERDICT_BLOCKED
-            elif enough and rate >= BLOCKED_EXIT:
+            elif enough and rate < WORKING_EXIT:
                 current = VERDICT_STRUGGLING
-            elif current == VERDICT_READY and enough:
-                current = VERDICT_BLOCKED
+        elif rate >= WORKING_ENTER or (current == VERDICT_READY and rate > 0):
+            # The first accepted decoy is the answer the operator is waiting
+            # for; it should not have to clear a statistical bar.
+            current = VERDICT_WORKING
+        elif enough and rate < BLOCKED_ENTER:
+            current = VERDICT_BLOCKED
+        elif enough and rate >= BLOCKED_EXIT:
+            current = VERDICT_STRUGGLING
+        elif current == VERDICT_READY and enough:
+            current = VERDICT_BLOCKED
 
-            self._verdict = current
-            return current
+        self._verdict = current
+        return current
 
     def recent_success_rate(self) -> "float | None":
         with self._lock:
-            outcomes = list(self._outcomes)
-        if not outcomes:
+            return self._recent_success_rate_locked()
+
+    def _recent_success_rate_locked(self) -> "float | None":
+        if not self._outcomes:
             return None
-        return sum(1 for ok in outcomes if ok) / len(outcomes)
+        return sum(1 for ok in self._outcomes if ok) / len(self._outcomes)
 
     def median_setup_ms(self) -> "float | None":
         with self._lock:
-            samples = sorted(self.setup_latencies)
+            return self._median_setup_ms_locked()
+
+    def _median_setup_ms_locked(self) -> "float | None":
+        samples = sorted(self.setup_latencies)
         if not samples:
             return None
         mid = len(samples) // 2
@@ -314,10 +337,17 @@ class Stats:
         return (samples[mid - 1] + samples[mid]) / 2.0
 
     def snapshot(self) -> dict:
-        """One consistent view of everything the renderers need."""
+        """One consistent view of everything the renderers need.
+
+        Every value is read under the same lock acquisition. Computing the
+        derived ones afterwards was cheaper but produced a torn view: a tunnel
+        counted in ``total_tunnels`` yet missing from ``success_rate``, or a
+        ``verdict`` reflecting outcomes newer than the counters printed beside it.
+        """
         now = time.monotonic()
         with self._lock:
-            data = {
+            attempts = self.attempts
+            return {
                 "uptime": now - self.started_at,
                 "total_tunnels": self.total_tunnels,
                 "active": self.active,
@@ -333,13 +363,19 @@ class Stats:
                 "peak_up": self.up_series.peak_rate(now),
                 "peak_down": self.down_series.peak_rate(now),
                 "idle_for": now - self.last_event_at,
+                # ``opened_at`` alone is not a total order: the monotonic clock is
+                # only granular to ~15 ms on Windows, so tunnels opened in the same
+                # tick would come back in an arbitrary order. The key increases
+                # once per tunnel and breaks every tie.
                 "tunnels": sorted(
-                    self._tunnels.values(), key=lambda t: t.opened_at, reverse=True
+                    self._tunnels.values(),
+                    key=lambda t: (t.opened_at, t.key), reverse=True,
                 ),
+                "attempts": attempts,
+                "success_rate": (
+                    1.0 if attempts == 0 else self.total_tunnels / attempts
+                ),
+                "median_setup_ms": self._median_setup_ms_locked(),
+                "verdict": self._verdict_locked(),
+                "recent_success_rate": self._recent_success_rate_locked(),
             }
-        data["attempts"] = self.attempts
-        data["success_rate"] = self.success_rate
-        data["median_setup_ms"] = self.median_setup_ms()
-        data["verdict"] = self.verdict()
-        data["recent_success_rate"] = self.recent_success_rate()
-        return data

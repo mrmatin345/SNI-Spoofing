@@ -126,8 +126,14 @@ async def relay(src: socket.socket, dst: socket.socket, peer_task, meter=None) -
             await loop.sock_sendall(dst, data)
             if meter is not None:
                 meter(len(data))
-    except OSError:
-        pass  # peer vanished mid-transfer; teardown below is the same either way
+    except (OSError, ValueError):
+        # OSError: the peer vanished mid-transfer.
+        # ValueError: the proactor loop raises a bare ``ValueError("eof")`` when a
+        # socket it is polling is closed underneath it, which is exactly what the
+        # teardown below does to the other direction. Both mean "this pair is
+        # finished", and letting the ValueError escape only reaches asyncio's
+        # exception handler as noise while skipping the cleanup.
+        pass
     finally:
         src.close()
         dst.close()
@@ -470,8 +476,12 @@ def main() -> int:
             ),
         )
         return 1
+    # Reached when the accept loop stopped on its own. That only happens when the
+    # injector thread died (its error was already reported), so this is a failure
+    # exit — but an ordinary shutdown is a success, and must not look like a crash
+    # to a wrapper script, a service manager or the Task Scheduler.
     ui.shutdown()
-    return 1
+    return 1 if proxy.injector_failed.is_set() else 0
 
 
 if __name__ == "__main__":

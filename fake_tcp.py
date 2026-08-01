@@ -112,14 +112,30 @@ class FakeInjectiveConnection(MonitorConnection):
         self.peer_sock = peer_sock
         self.running_loop = asyncio.get_running_loop()
 
-    def signal(self, msg: str) -> None:
-        """Report the handshake outcome to the waiting coroutine (thread-safe)."""
+    def signal(self, msg: str, close: bool = False) -> None:
+        """Report the handshake outcome to the waiting coroutine (thread-safe).
+
+        With *close* the two sockets are torn down as well — on the event loop's
+        thread, never on the caller's. Both are registered with the loop's
+        selector for as long as ``sock_recv``/``sock_connect`` is pending, so
+        closing them from the WinDivert thread races the loop's own bookkeeping:
+        the selector can be left holding a stale registration, and on Windows the
+        loop can surface it as ``OSError: [WinError 10038]`` from inside an
+        unrelated callback.
+        """
         self.t2a_msg = msg
         try:
-            self.running_loop.call_soon_threadsafe(self.t2a_event.set)
+            self.running_loop.call_soon_threadsafe(self._deliver, close)
         except RuntimeError:
             # Loop already closed (we are shutting down); nobody left to wake.
             pass
+
+    def _deliver(self, close: bool) -> None:
+        """Wake the waiting coroutine. Runs on the event loop thread only."""
+        if close:
+            self.sock.close()
+            self.peer_sock.close()
+        self.t2a_event.set()
 
 
 class FakeTcpInjector(TcpInjector):
@@ -128,6 +144,16 @@ class FakeTcpInjector(TcpInjector):
         super().__init__(w_filter)
         self.connections = connections
         self._sender = _DelayedSender()
+        # Two threads inject through the same WinDivert handle: the receive loop
+        # (forwarding what it captured) and the decoy sender. WinDivertSend is not
+        # documented as thread-safe on one handle, and both paths hand the driver a
+        # ctypes buffer built from the packet they own, so serialise the calls.
+        self._send_lock = threading.Lock()
+
+    def _send(self, packet: Packet, recalculate_checksum: bool = False) -> None:
+        """Inject *packet*, serialised against the other thread's injections."""
+        with self._send_lock:
+            self.w.send(packet, recalculate_checksum)
 
     # -- decoy injection ---------------------------------------------------- #
 
@@ -143,18 +169,16 @@ class FakeTcpInjector(TcpInjector):
 
             fake_data = connection.fake_data
             packet.tcp.psh = True
+            # Growing the payload rebuilds the packet buffer, and pydivert's
+            # payload setter updates ip.packet_len itself on that path.
             packet.tcp.payload = fake_data
-            # Growing the payload rebuilds the buffer; keep the IP total-length
-            # field in step with it explicitly rather than relying on which
-            # branch of pydivert's payload setter ran.
-            packet.ip.packet_len = len(packet.raw)
             if packet.ipv4:
                 packet.ipv4.ident = (packet.ipv4.ident + 1) & 0xffff
             # One record *behind* the real stream: the peer drops it as already
             # acknowledged, the DPI middlebox parses it as the ClientHello.
             packet.tcp.seq_num = (connection.syn_seq + 1 - len(fake_data)) & 0xffffffff
             connection.fake_sent = True
-            self.w.send(packet, True)
+            self._send(packet, True)
 
     # -- packet handlers ---------------------------------------------------- #
 
@@ -164,10 +188,10 @@ class FakeTcpInjector(TcpInjector):
         ui.handshake_failed(dest=(connection.dst_ip, connection.dst_port),
                             reason=info_m, key=connection.src_port)
         connection.monitor = False
-        connection.sock.close()
-        connection.peer_sock.close()
-        connection.signal(MSG_UNEXPECTED_CLOSE)
-        self.w.send(packet, False)
+        # The sockets belong to the event loop, so it closes them: signal(close=True)
+        # hops over with call_soon_threadsafe instead of closing from this thread.
+        connection.signal(MSG_UNEXPECTED_CLOSE, close=True)
+        self._send(packet, False)
 
     def on_inbound_packet(self, packet: Packet, connection: FakeInjectiveConnection):
         if connection.syn_seq == -1:
@@ -189,7 +213,7 @@ class FakeTcpInjector(TcpInjector):
                                               ack_num) + " " + str(connection.syn_seq))
                 return
             connection.syn_ack_seq = seq_num
-            self.w.send(packet, False)
+            self._send(packet, False)
             return
 
         if flags == _ACK and connection.fake_sent and _payload_len(packet) == 0:
@@ -230,7 +254,7 @@ class FakeTcpInjector(TcpInjector):
                     seq_num) + " " + str(connection.syn_seq))
                 return
             connection.syn_seq = seq_num
-            self.w.send(packet, False)
+            self._send(packet, False)
             return
 
         if flags == _ACK and _payload_len(packet) == 0:
@@ -247,7 +271,7 @@ class FakeTcpInjector(TcpInjector):
                                               ack_num) + " " + str(connection.syn_ack_seq))
                 return
 
-            self.w.send(packet, False)
+            self._send(packet, False)
             connection.sch_fake_sent = True
             self._sender.submit(self.send_fake, packet, connection)
             return
@@ -267,11 +291,11 @@ class FakeTcpInjector(TcpInjector):
         connection = self.connections.get(c_id)
         if connection is None:
             # Not one of ours (or already retired): pass it through untouched.
-            self.w.send(packet, False)
+            self._send(packet, False)
             return
 
         with connection.thread_lock:
             if not connection.monitor:
-                self.w.send(packet, False)
+                self._send(packet, False)
                 return
             handler(packet, connection)

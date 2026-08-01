@@ -212,10 +212,9 @@ SNI_UI=ascii  python -m utils.ui.demo  # the legacy-console glyph set
 | `injector.py`               | Thin WinDivert wrapper (open / receive / re-inject).      |
 | `monitor_connection.py`     | Per-connection handshake state shared with the injector.  |
 | `utils/config.py`           | `config.json` loading and validation (no side effects).   |
-| `utils/packet_templates.py` | Byte-level TLS record builders.                           |
+| `utils/packet_templates.py` | Byte-level TLS ClientHello builder.                       |
 | `utils/network_tools.py`    | Interface discovery and hostname resolution.              |
 | `utils/ui/`                 | The console (purely presentational — see below).          |
-| `utils/console.py`          | Compatibility shim for the pre-2.0 import path.           |
 
 The console is a package, because it is the part of this project most likely to
 be read, tweaked and restyled:

@@ -605,14 +605,6 @@ def test_legacy_stats_attributes_survive():
         assert isinstance(getattr(ui.stats, name), int)
 
 
-def test_the_old_import_path_still_works():
-    import utils.console as legacy
-
-    assert legacy.ui is not None
-    assert hasattr(legacy, "DEBUG")
-    assert callable(legacy.silence_event_loop_noise)
-
-
 def test_benign_loop_noise_is_swallowed_and_real_errors_are_not():
     class FakeLoop:
         def __init__(self):

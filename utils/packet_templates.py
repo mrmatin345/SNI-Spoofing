@@ -1,7 +1,7 @@
-"""Byte-level builders for the decoy TLS records.
+"""Byte-level builders for the decoy TLS ClientHello.
 
-The templates are captured from a real TLS 1.3 handshake and sliced into fixed
-"static" chunks. Only the fields the bypass actually needs to vary (randoms,
+The template is captured from a real TLS 1.3 handshake and sliced into fixed
+"static" chunks. Only the fields the bypass actually needs to vary (random,
 session id, key share and — crucially — the SNI) are substituted back in, which
 keeps the decoy indistinguishable from an ordinary ClientHello while staying
 allocation-cheap: building one is a handful of slice concatenations, no parsing.
@@ -86,39 +86,3 @@ class ClientHelloMaker:
         if cls.get_client_response_with(app_data1) != client_response_bytes:
             raise ValueError("client response does not match the template layout")
         return app_data1
-
-
-class ServerHelloMaker:
-    tls_sh_template_str = "160303007a0200007603035e39ed63ad58140fbd12af1c6a37c879299a39461b308d63cb1dae291c5b69702057d2a640c5ca53fed0f24491baaf96347f12db603fd1babe6bc3ad0b6fbde406130200002e002b0002030400330024001d0020d934ed49a1619be820856c4986e865c5b0e4eb188ebd30193271e8171152eb4e"
-    tls_sh_template = bytes.fromhex(tls_sh_template_str)
-    static1 = tls_sh_template[:11]
-    static2 = b"\x20"
-    static3 = tls_sh_template[76:95]
-    tls_change_cipher = b"\x14\x03\x03\x00\x01\x01"
-    tls_app_data_header = b"\x17\x03\x03"
-    # static1 (11) + rnd (32) + static2 (1) + sess_id (32) + static3 (19)
-    # + key_share (32) + change_cipher (6) + app_data_header (3) + length (2)
-    header_len = 138
-
-    @classmethod
-    def get_server_hello_with(cls, rnd: bytes, sess_id: bytes, key_share: bytes, app_data1: bytes) -> bytes:
-        return b"".join((
-            cls.static1, rnd, cls.static2, sess_id, cls.static3, key_share,
-            cls.tls_change_cipher, cls.tls_app_data_header,
-            struct.pack("!H", len(app_data1)), app_data1,
-        ))
-
-    @classmethod
-    def parse_server_hello(cls, server_hello_bytes: bytes):
-        if len(server_hello_bytes) < cls.header_len:
-            raise ValueError(
-                "server hello must be at least %d bytes, got %d"
-                % (cls.header_len, len(server_hello_bytes))
-            )
-        rnd = server_hello_bytes[11:43]
-        sess_id = server_hello_bytes[44:76]
-        key_share = server_hello_bytes[95:127]
-        app_data1 = server_hello_bytes[cls.header_len:]
-        if cls.get_server_hello_with(rnd, sess_id, key_share, app_data1) != server_hello_bytes:
-            raise ValueError("server hello does not match the template layout")
-        return rnd, sess_id, key_share, app_data1
